@@ -133,6 +133,8 @@ GeoJSON `FeatureCollection` с полигонами (`MultiPolygon`/`Polygon`, W
   }
 }
 ```
+Для каждой записи в `predictions` поле `obs_status` обязательно. При отсутствии поля команда импорта отклоняет набор.
+
 Для пропусков (`ice_cover`, `cloudy_missing`, `insufficient_pixels`) Часть 2 честно передаёт `obs_status` и `null`, а `graph_cli.py import-results` сохраняет в граф знаний наблюдение без числа и без прогноза, сохраняя непрерывную историю.
 
 ---

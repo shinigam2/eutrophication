@@ -100,7 +100,7 @@ def test_observation_statuses_and_load_results_validation(tmp_path):
 
 
 def test_search_records_on_search_test_ttl_and_legacy_obs_status():
-    """Пункты 4 и 6б: фильтры search_records() на search_test.ttl + согласованность obs_status='valid' без трипла."""
+    """Фильтры поиска и выдача для наблюдений без явно заданного статуса."""
     g = graph_cli.load_graph(ROOT / "data/knowledge_graph/search_test.ttl")
 
     assert len(graph_cli.search_records(graph=g)) == 5
@@ -120,11 +120,14 @@ def test_search_records_on_search_test_ttl_and_legacy_obs_status():
     row_21, = graph_cli.search_records(graph=g, water_body_id="test-myastro", target_date="2026-11-21")
     assert row_21["differenceUgL"] == 6.0
 
-    # Пункт 4: наблюдения без явного трипла eutro:obsStatus считаются valid и в SEARCH, и в фильтре obs_status='valid'
+    assert len(graph_cli.search_records(graph=g, obs_status="valid")) == 3
+
     g.remove((None, EUTRO.obsStatus, None))
-    valid_rows = graph_cli.search_records(graph=g, obs_status="valid")
-    assert len(valid_rows) == 3
-    assert all(r["obsStatus"] == "valid" and r["observedUgL"] is not None for r in valid_rows)
+    assert graph_cli.search_records(graph=g, obs_status="valid") == []
+    rows = graph_cli.search_records(graph=g, record_type="observation")
+    assert len(rows) == 3
+    assert all(r["obsStatus"] is None and r["observedUgL"] is None for r in rows)
+    assert all(r["differenceUgL"] is None for r in rows)
 
 
 def test_cli_import_results_history_and_get_forecast_with_local_graph(tmp_path):

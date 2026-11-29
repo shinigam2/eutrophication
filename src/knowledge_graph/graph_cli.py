@@ -79,8 +79,7 @@ WHERE {
   OPTIONAL {
     ?observation a eutro:Observation ; eutro:waterBody ?water ; eutro:observedDate ?sliceDate .
     BIND(?sliceDate AS ?observedDate)
-    OPTIONAL { ?observation eutro:obsStatus ?rawObsStatus . }
-    BIND(COALESCE(?rawObsStatus, "valid") AS ?obsStatus)
+    OPTIONAL { ?observation eutro:obsStatus ?obsStatus . }
     OPTIONAL { ?observation eutro:chlorophyllUgL ?measuredUgL . }
     BIND(IF(?obsStatus IN ("valid", "interpolated_1step"), ?measuredUgL, ?missingObservationValue) AS ?observedUgL)
   }
@@ -189,7 +188,9 @@ def insert_records(phase, records):
         if phase == "forecast":
             detail_term = "UNDEF" if record_detail is None else f'"{record_detail}"^^xsd:date'
         else:
-            detail_term = json.dumps(record_detail or "valid")
+            if record_detail not in OBSERVATION_STATUSES:
+                raise ValueError(f"укажи допустимый статус наблюдения для {water_body_id!r} на {record_date}")
+            detail_term = json.dumps(record_detail)
         values.append(f'    ({id_literal} "{record_date}"^^xsd:date {value_term} {detail_term})')
 
     delete_alert = insert_alert = match_alert = ""
@@ -237,7 +238,7 @@ WHERE {{
   OPTIONAL {{
     ?existing a eutro:{record_type} ; eutro:waterBody ?water ; eutro:{date_property} ?recordDate .
   }}
-  BIND(IRI(CONCAT(STR(eutro:), "{record_type.lower()}/", ?waterSegment, "/date/", STR(?recordDate))) AS ?newRecord)
+  BIND(IRI(CONCAT(STR(eutro:), "{record_type.lower()}/", ?waterSegment, "/", STR(?recordDate))) AS ?newRecord)
   BIND(COALESCE(?existing, ?newRecord) AS ?record)
   OPTIONAL {{ ?record eutro:chlorophyllUgL ?oldValue . }}
   OPTIONAL {{ ?record eutro:{detail_property} ?oldDetail . }}
@@ -246,7 +247,7 @@ WHERE {{
 """
 
 
-def insert_record(phase, water_body_id, record_date, value, name, *, base_date=None, obs_status="valid"):
+def insert_record(phase, water_body_id, record_date, value, name, *, base_date=None, obs_status=None):
     detail = base_date if phase == "forecast" else obs_status
     operation = insert_records(phase, [(water_body_id, record_date, value, detail)])
     if name:
@@ -264,6 +265,11 @@ WHERE {{
 
 
 def load_results(results_path):
+    forecasts, observations, _ = parse_result_import(results_path)
+    return forecasts, observations
+
+
+def parse_result_import(results_path):
     source = json.loads(results_path.read_text(encoding="utf-8"))
     predictions = source.get("predictions") if isinstance(source, dict) else None
     if not isinstance(predictions, dict):
@@ -271,6 +277,7 @@ def load_results(results_path):
 
     forecasts = {}
     observations = {}
+    withdrawals = set()
     for key, prediction in predictions.items():
         if not isinstance(prediction, dict):
             raise ValueError(f"запись {key!r} должна быть объектом")
@@ -279,7 +286,7 @@ def load_results(results_path):
         raw_target_date = prediction.get("date")
         raw_observed = prediction.get("chl_a_current_ug_l")
         raw_predicted = prediction.get("chl_a_pred_ug_l")
-        obs_status = prediction.get("obs_status", "valid")
+        obs_status = prediction.get("obs_status")
         if not isinstance(water_id, str) or not water_id.strip():
             raise ValueError(f"запись {key!r}: укажи water_body_id")
         water_id = water_id.strip()
@@ -298,14 +305,21 @@ def load_results(results_path):
             base_date = parse_date(raw_base_date)
             observed = parse_concentration(str(raw_observed)) if obs_status in VALUE_OBSERVATION_STATUSES else None
             records_to_add = [((water_id, base_date, observed, obs_status), observations)]
-            if raw_predicted is not None:
-                if type(raw_predicted) not in (int, float) or not isinstance(raw_target_date, str):
-                    raise ValueError(f"запись {key!r}: для прогноза укажи дату date и числовое chl_a_pred_ug_l")
-                target_date = parse_date(raw_target_date)
-                if target_date <= base_date:
-                    raise ValueError(f"запись {key!r}: date должна быть позже base_date")
-                predicted = parse_concentration(str(raw_predicted))
-                records_to_add.append(((water_id, target_date, predicted, base_date), forecasts))
+            if "chl_a_pred_ug_l" in prediction:
+                target_date = None
+                if raw_target_date is not None:
+                    if not isinstance(raw_target_date, str):
+                        raise ValueError(f"запись {key!r}: date должна содержать дату строкой или null")
+                    target_date = parse_date(raw_target_date)
+                    if target_date <= base_date:
+                        raise ValueError(f"запись {key!r}: date должна быть позже base_date")
+                if raw_predicted is None:
+                    withdrawals.add((water_id, base_date, target_date))
+                else:
+                    if type(raw_predicted) not in (int, float) or target_date is None:
+                        raise ValueError(f"запись {key!r}: для прогноза укажи дату date и числовое chl_a_pred_ug_l")
+                    predicted = parse_concentration(str(raw_predicted))
+                    records_to_add.append(((water_id, target_date, predicted, base_date), forecasts))
         except argparse.ArgumentTypeError as error:
             raise ValueError(f"запись {key!r}: {error}") from error
         for record, records in records_to_add:
@@ -313,7 +327,37 @@ def load_results(results_path):
             if record_key in records and records[record_key] != record:
                 raise ValueError(f"запись {key!r}: противоречивые данные для {water_id!r} на {record[1]}")
             records[record_key] = record
-    return list(forecasts.values()), list(observations.values())
+    for water_id, target_date, _, base_date in forecasts.values():
+        if (water_id, base_date, target_date) in withdrawals or (water_id, base_date, None) in withdrawals:
+            raise ValueError(f"противоречивые данные: прогноз для {water_id!r} на {target_date} одновременно задан и отозван")
+    return list(forecasts.values()), list(observations.values()), withdrawals
+
+
+def delete_forecasts(withdrawals):
+    rows = []
+    for water_id, base_date, target_date in withdrawals:
+        water = json.dumps(water_id, ensure_ascii=False)
+        target = f'"{target_date}"^^xsd:date' if target_date is not None else "UNDEF"
+        rows.append(f'    ({water} "{base_date}"^^xsd:date {target})')
+    values = "\n".join(rows)
+    return f"""
+DELETE {{
+  ?forecast ?property ?value .
+  ?alert ?alertProperty ?alertValue .
+}}
+WHERE {{
+  VALUES (?waterId ?baseDate ?targetDate) {{
+{values}
+  }}
+  ?water eutro:waterBodyId ?waterId .
+  ?forecast a eutro:Forecast ; eutro:waterBody ?water ;
+      eutro:baseDate ?baseDate ; eutro:targetDate ?targetDate ;
+      ?property ?value .
+  OPTIONAL {{
+    ?alert a eutro:Alert ; eutro:forForecast ?forecast ; ?alertProperty ?alertValue .
+  }}
+}}
+"""
 
 
 def load_graph(graph_path):
@@ -507,7 +551,7 @@ def main():
     parser.add_argument("--target-date", type=parse_date, help="дата, на которую сделан прогноз")
     parser.add_argument("--observed-date", type=parse_date, help="дата среза наблюдения")
     parser.add_argument("--obs-status", choices=OBSERVATION_STATUSES,
-                        help="статус для observe, по умолчанию valid")
+                        help="обязательный статус для observe")
     parser.add_argument("--value", type=parse_concentration, help="концентрация хлорофилла-а в мкг/л")
     args = parser.parse_args()
 
@@ -539,9 +583,11 @@ def main():
         results_path = (args.input or DEFAULT_RESULTS).expanduser().resolve()
         endpoint = None if args.graph is not None else (args.endpoint or DEFAULT_ENDPOINT)
         try:
-            forecasts, observations = load_results(results_path)
+            forecasts, observations, withdrawals = parse_result_import(results_path)
             if observations:
                 operations = [insert_records("observe", observations)]
+                if withdrawals:
+                    operations.append(delete_forecasts(withdrawals))
                 if forecasts:
                     operations.extend((SEED_RULE, insert_records("forecast", forecasts)))
                 apply_updates(graph_path, endpoint, *operations)
@@ -596,7 +642,7 @@ def main():
 
     if not water_body_id:
         parser.error("укажи --water-body-id")
-    obs_status = args.obs_status or "valid"
+    obs_status = args.obs_status
     if args.phase == "forecast":
         if args.base_date is None or args.target_date is None or args.value is None or args.observed_date is not None:
             parser.error("для forecast укажи --base-date, --target-date и --value")
@@ -604,8 +650,11 @@ def main():
             parser.error("--target-date должна быть позже --base-date")
         record_date = args.target_date
     else:
-        if args.observed_date is None or args.base_date is not None or args.target_date is not None:
-            parser.error("для observe укажи --observed-date")
+        if (
+            args.observed_date is None or obs_status is None
+            or args.base_date is not None or args.target_date is not None
+        ):
+            parser.error("для observe укажи --observed-date и --obs-status")
         if obs_status in VALUE_OBSERVATION_STATUSES and args.value is None:
             parser.error(f"для observe со статусом {obs_status} укажи --value")
         if obs_status in MISSING_OBSERVATION_STATUSES and args.value is not None:

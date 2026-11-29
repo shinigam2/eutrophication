@@ -885,7 +885,7 @@ class GraphCliEngine:
 
         water_segment = quote(str(wb_id), safe="")
         water = self._registered_waters.get(str(wb_id)) or URIRef(f"{self.mod.BASE_IRI}water/{water_segment}")
-        record = URIRef(f"{self.mod.BASE_IRI}forecast/{water_segment}/date/{target_date.isoformat()}")
+        record = URIRef(f"{self.mod.BASE_IRI}forecast/{water_segment}/{target_date.isoformat()}")
 
         work.add((water, RDF.type, eutro.WaterBody))
         work.add((water, eutro.waterBodyId, Literal(str(wb_id))))
