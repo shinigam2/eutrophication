@@ -1512,7 +1512,7 @@
       const bloomThr = (lake && lake.bloom_ug_l) || 25;
       const interval = (p.pred_low_ug_l != null && p.pred_high_ug_l != null)
         ? `Диапазон ±MAE (${fmtNum(p.uncertainty_ug_l, 1)}): ${fmtNum(p.pred_low_ug_l, 1)} – ${fmtNum(p.pred_high_ug_l, 1)} мкг/л`
-        : 'Интервал ±MAE будет показан после подключения model_metrics.json';
+        : 'Интервал неопределённости для этого прогноза недоступен';
       const probPct = p.bloom_probability != null ? Math.round(p.bloom_probability * 100) : null;
       const attPct = p.attention_probability != null ? Math.round(p.attention_probability * 100) : null;
       const isRed = p.alert_level === 'RED';

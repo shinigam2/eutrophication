@@ -717,9 +717,8 @@ class GraphCliEngine:
     правило eutro:Alert при ?value >= ?threshold и запрос SEARCH) поверх RDF-графа:
       - alertStatus == "warning"         -> GREEN/RED: "RED"   (chl >= eutro:thresholdUgL)
       - alertStatus == "below_threshold" -> GREEN/RED: "GREEN" (chl <  eutro:thresholdUgL)
-    Если задан OXIGRAPH_URL и Oxigraph доступен — сначала проверяет сохранённый прогноз в Oxigraph
-    через read_history(..., target_date=...), иначе выполняет те же SPARQL-правила локально в памяти
-    через rdflib без записи в graph.ttl на диске.
+    Читает сохранённые спутниковые прогнозы из Oxigraph и оценивает новые прогнозы
+    по тем же SPARQL-правилам локально в памяти через rdflib.
 
     Возвращает только реально вычисленные данные (2-уровневый статус из SPARQL-графа Части 3
     и алгебраический индекс трофности Карлсона TSI), без заглушек и выдуманных рекомендаций.
@@ -746,7 +745,7 @@ class GraphCliEngine:
         self.mod = importlib.import_module(module)
         required = (
             "load_graph", "insert_records", "SEARCH", "SEARCH_PATTERNS",
-            "PREFIXES", "BASE_IRI", "ALERT_RULE_ID", "SEED_RULE", "read_history",
+            "PREFIXES", "BASE_IRI", "ALERT_RULE_ID", "SEED_RULE", "search_records",
         )
         missing = [name for name in required if not hasattr(self.mod, name)]
         if missing:
@@ -858,20 +857,25 @@ class GraphCliEngine:
         oxi = f", Oxigraph={self.oxigraph_url}" if self.oxigraph_url else ""
         return f"{src}, порог {self.threshold_ug_l:g} мкг/л, 2 уровня GREEN/RED{oxi}"
 
-    def _try_oxigraph(self, wb_id: str, target_date: date, chl: float) -> Optional[Tuple[str, float]]:
-        if not self.oxigraph_url:
-            return None
+    def saved_forecasts(self, base_dates, wb_id: Optional[str] = None) -> Dict[Tuple[str, date], dict]:
+        if not self.oxigraph_url or not base_dates:
+            return {}
+        dates = {(base.isoformat(), _forecast_target_date(base).isoformat()): base for base in base_dates}
+        targets = [target for _, target in dates]
         try:
-            rows = self.mod.read_history(None, wb_id, endpoint=self.oxigraph_url, target_date=target_date)
+            rows = self.mod.search_records(
+                endpoint=self.oxigraph_url, record_type="forecast", water_body_id=wb_id,
+                date_from=min(targets), date_to=max(targets),
+            )
         except (OSError, ValueError):
-            return None
+            return {}
+        forecasts = {}
         for row in rows:
-            pred = _num(row.get("predictedUgL"))
-            status = row.get("alertStatus")
-            if pred is not None and abs(pred - float(chl)) <= 0.1 and status in ("warning", "below_threshold"):
-                thr = _num(row.get("thresholdUgL")) or self.threshold_ug_l
-                return str(status), float(thr)
-        return None
+            base = dates.get((row["baseDate"], row["targetDate"]))
+            if (base is not None and row["predictedUgL"] is not None
+                    and row["alertStatus"] in ("warning", "below_threshold")):
+                forecasts[row["waterBodyId"], base] = row
+        return forecasts
 
     def _evaluate_rdflib(
         self, wb_id: str, wb_name: Optional[str], base_date: date, target_date: date, chl: float
@@ -922,10 +926,18 @@ class GraphCliEngine:
         registry: Optional[Dict[str, dict]] = None,
     ) -> AlertVerdict:
         base_date = d if isinstance(d, date) else date.fromisoformat(str(d)[:10])
+        saved = self.saved_forecasts((base_date,), wb_id).get((wb_id, base_date))
+        if saved is not None and abs(saved["predictedUgL"] - float(chl)) <= 0.1:
+            return self.forecast_verdict(wb_id, wb_name, base_date, chl, saved=saved)
+        return self.forecast_verdict(wb_id, wb_name, base_date, chl)
+
+    def forecast_verdict(
+        self, wb_id: str, wb_name: str, base_date: date, chl: float, *, saved: Optional[dict] = None
+    ) -> AlertVerdict:
         target_date = _forecast_target_date(base_date)
-        oxi_hit = self._try_oxigraph(wb_id, target_date, chl)
-        if oxi_hit is not None:
-            alert_status, threshold = oxi_hit
+        if saved is not None:
+            alert_status = saved["alertStatus"]
+            threshold = saved["thresholdUgL"] if saved["thresholdUgL"] is not None else self.threshold_ug_l
             backend = "Oxigraph"
         else:
             alert_status, threshold = self._evaluate_rdflib(wb_id, wb_name, base_date, target_date, chl)

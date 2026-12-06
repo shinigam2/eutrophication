@@ -309,6 +309,13 @@ def _obs_tsi_fields(chl: Optional[float], tsi_raw: Optional[float]) -> Tuple[Opt
     return tsi, stubs.trophic_class(tsi)
 
 
+def _saved_forecasts(c: dict, mode: str, dates, wb_id: Optional[str] = None) -> Dict[Tuple[str, date], dict]:
+    engine = c["engine"]
+    if mode == "satellite" and _is_real(c, "part1") and isinstance(engine, adapters.GraphCliEngine):
+        return engine.saved_forecasts(dates, wb_id)
+    return {}
+
+
 # ------------------------------------------------------------------ основные сценарии
 def run_pipeline(c: dict, wb_id: str, requested: date, mode: str = "satellite") -> Optional[dict]:
     """Возвращает словарь полей AlertResponse или None, если на дату нет данных.
@@ -337,6 +344,10 @@ def run_pipeline(c: dict, wb_id: str, requested: date, mode: str = "satellite") 
     status = f.get("obs_status")
     chl_current = f.get("chl_a_current")
     tsi_raw = f.get("tsi_current")
+    base_date = f["date_used"]
+    saved = _saved_forecasts(c, mode, (base_date,), wb_id).get((wb_id, base_date))
+    if status in NO_OBSERVATION:
+        chl_current = tsi_raw = None
     base_notes = _base_notes(c, mode, f)
     if is_two_stage and status not in NO_OBSERVATION and ("_frame" in f or "_opt_frame" in f):
         chl_current = round(pred["predictor"].estimate_current(f), 2)
@@ -359,7 +370,7 @@ def run_pipeline(c: dict, wb_id: str, requested: date, mode: str = "satellite") 
         observation=_observation(f, demo), sources=_base_sources(c, mode, f),
         notes=base_notes)
 
-    if status in NO_OBSERVATION:                                   # наблюдения нет: ничего не придумываем
+    if saved is None and status in NO_OBSERVATION:
         return {**result, "chl_a_current": None, "observed_tsi": None, "observed_trophic_class": None,
                 "chl_a_forecast": None,
                 "pred_low_ug_l": None, "pred_high_ug_l": None, "uncertainty_ug_l": None,
@@ -368,7 +379,8 @@ def run_pipeline(c: dict, wb_id: str, requested: date, mode: str = "satellite") 
                 "reasons": [NO_OBSERVATION_TEXT.get(status, f"Нет наблюдения ({status}): прогноз не строится")],
                 "recommendations": []}
 
-    if (not pred["real"] and not demo) or ("_frame" not in f and not demo):
+    can_predict = status not in NO_OBSERVATION and (demo or (pred["real"] and "_frame" in f))
+    if saved is None and not can_predict:
         reason = (f"Прогноз недоступен: модель режима '{mode}' не подключена (Часть 2)"
                   if not pred["real"]
                   else "Декада восстановлена 1-шаговой интерполяцией: отображён фактический ряд, прогноз не строится")
@@ -379,18 +391,36 @@ def run_pipeline(c: dict, wb_id: str, requested: date, mode: str = "satellite") 
                 "reasons": [reason],
                 "recommendations": []}
 
-    chl, prob, att = _predict_one(pred["predictor"], f)            # Часть 2
-    mae = model_mae(c, mode)
-    low = high = None
     notes = list(result["notes"])
-    if mae is not None:
-        low, high = round(max(chl - mae, 0.0), 2), round(chl + mae, 2)
+    low = high = mae = prob = att = None
+    predicted = None
+    if can_predict:
+        try:
+            predicted = _predict_one(pred["predictor"], f)
+        except Exception:
+            if saved is None:
+                raise
+
+    if saved is not None:
+        chl = saved["predictedUgL"]
+        notes.append("Показан сохранённый прогноз из Oxigraph.")
     else:
-        notes.append("В model_metrics.json нет MAE — доверительный интервал не рассчитан.")
-    v = _assess_verdict(                                           # Часть 3
-        c["engine"], wb_id, wb, f["date_used"], chl, prob,
-        f["temp_mean_14d"], f["calm_fraction_7d"], att, c["registry"],
-    )
+        chl = predicted[0]
+    if predicted is not None and predicted[0] == chl:
+        _, prob, att = predicted
+        mae = model_mae(c, mode)
+        if mae is not None:
+            low, high = round(max(chl - mae, 0.0), 2), round(chl + mae, 2)
+        else:
+            notes.append("В model_metrics.json нет MAE — доверительный интервал не рассчитан.")
+    engine = c["engine"]
+    if isinstance(engine, adapters.GraphCliEngine):
+        v = engine.forecast_verdict(wb_id, wb["name"], base_date, chl, saved=saved)
+    else:
+        v = _assess_verdict(
+            engine, wb_id, wb, base_date, chl, prob,
+            f["temp_mean_14d"], f["calm_fraction_7d"], att, c["registry"],
+        )
     return {**result, "chl_a_current": chl_current, "chl_a_forecast": chl,
             "pred_low_ug_l": low, "pred_high_ug_l": high, "uncertainty_ug_l": mae,
             "bloom_probability": prob, "attention_probability": att,
@@ -501,6 +531,12 @@ def history(c: dict, wb_id: str, mode: str = "satellite", end: Optional[date] = 
                                is_interpolated=m["is_interpolated"], forecast=fc,
                                forecast_low=fc_lo, forecast_high=fc_hi))
 
+    saved = _saved_forecasts(c, mode, [point["date"] for point in points], wb_id)
+    for point in points:
+        row = saved.get((wb_id, point["date"]))
+        if row is not None and row["predictedUgL"] != point["forecast"]:
+            point.update(forecast=row["predictedUgL"], forecast_low=None, forecast_high=None)
+
     src = _base_sources(c, mode, dict(source=None, temp_mean_14d=1, calm_fraction_7d=None)) if not demo \
         else [DEMO_SOURCE]
     return dict(water_body_id=wb_id, mode=mode, horizon_days=HORIZON_DAYS, points=points,
@@ -556,13 +592,37 @@ def _lab_points_by_lake(c: dict) -> Dict[str, List[dict]]:
     return out
 
 
+def _timeline_with_saved_forecasts(c: dict, mode: str, payload: dict) -> dict:
+    if mode != "satellite" or not getattr(c["engine"], "oxigraph_url", None):
+        return payload
+    saved = _saved_forecasts(c, mode, [date.fromisoformat(d) for d in payload["dates"]])
+    snapshots = payload["snapshots"]
+    updated = {}
+    for (wb_id, base_date), row in saved.items():
+        day = base_date.isoformat()
+        if wb_id in snapshots.get(day, {}):
+            if day not in updated:
+                updated[day] = dict(snapshots[day])
+            lake_snapshots = updated[day]
+            snapshot = lake_snapshots[wb_id]
+            lake_snapshots[wb_id] = {
+                **snapshot,
+                "f": row["predictedUgL"],
+                "p": snapshot["p"] if row["predictedUgL"] == snapshot["f"] else None,
+                "a": adapters.ALERT_LEVEL_MAP[row["alertStatus"].upper()],
+            }
+    if not updated:
+        return payload
+    return {**payload, "snapshots": {**snapshots, **updated}, "has_forecast": True}
+
+
 def timeline(c: dict, mode: str = "satellite") -> dict:
     """Компактный снимок всех декад (2018–2026) по всем водоёмам для плавной линии времени (60 FPS)."""
     if mode not in MODES:
         raise ValueError(f"Неизвестный режим '{mode}'. Допустимо: {', '.join(MODES)}")
     cache = c.setdefault("timeline_cache", {})
     if mode in cache:
-        return cache[mode]
+        return _timeline_with_saved_forecasts(c, mode, cache[mode])
 
     demo = not _is_real(c, "part1")
     pred = c["predictors"][mode]
@@ -717,7 +777,7 @@ def timeline(c: dict, mode: str = "satellite") -> dict:
         "lab_points": _lab_points_by_lake(c),
     }
     cache[mode] = payload
-    return payload
+    return _timeline_with_saved_forecasts(c, mode, payload)
 
 
 def mode_catalog(c: dict) -> dict:

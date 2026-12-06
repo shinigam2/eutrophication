@@ -223,3 +223,51 @@ def test_api_real_repo_part3_connected():
             os.environ.pop("PROJECT_ROOT", None)
         else:
             os.environ["PROJECT_ROOT"] = old_root
+
+
+def test_saved_forecast_edits_reach_predict_history_and_cached_timeline(monkeypatch):
+    from datetime import date
+    from pathlib import Path
+
+    from rdflib import Graph
+    from src.knowledge_graph import graph_cli
+
+    monkeypatch.setenv("PROJECT_ROOT", str(Path(__file__).resolve().parents[1]))
+    monkeypatch.setenv("OXIGRAPH_URL", "http://127.0.0.1:1")
+    graph = Graph()
+    graph.update(graph_cli.PREFIXES + graph_cli.SEED_RULE)
+    base_date = date(2026, 11, 11)
+    target_date = date(2026, 11, 21)
+
+    def graph_query(_endpoint, route, content, _media_type):
+        assert route == "query"
+        return graph.query(content.decode()).serialize(format="json")
+
+    monkeypatch.setattr(graph_cli, "oxigraph_post", graph_query)
+    with TestClient(app) as client:
+        predict_url = f"/predict/naroch?date={base_date}"
+        initial = client.get(predict_url).json()
+        assert initial["chl_a_forecast"] is not None
+        client.get("/timeline").raise_for_status()
+
+        for value, expected_level in ((32.5, "RED"), (8.0, "GREEN")):
+            graph.update(graph_cli.PREFIXES + graph_cli.insert_records(
+                "forecast", [("naroch", target_date, value, base_date)],
+            ))
+            predicted = client.get(predict_url).json()
+            assert predicted["chl_a_current"] == initial["chl_a_current"]
+            assert predicted["chl_a_forecast"] == value
+            assert predicted["alert_level"] == expected_level
+            assert "Oxigraph" in predicted["reasons"][0]
+            assert predicted["bloom_probability"] is None and predicted["pred_high_ug_l"] is None
+
+            history = client.get(f"/history/naroch?date={base_date}&limit=12").json()
+            point = next(point for point in history["points"] if point["date"] == str(base_date))
+            assert point["forecast"] == value and point["forecast_high"] is None
+            snapshot = client.get("/timeline").json()["snapshots"][str(base_date)]["naroch"]
+            assert (snapshot["f"], snapshot["a"], snapshot["p"]) == (value, expected_level, None)
+
+        graph.update(graph_cli.PREFIXES + graph_cli.delete_forecasts({("naroch", base_date, target_date)}))
+        assert client.get(predict_url).json()["chl_a_forecast"] == initial["chl_a_forecast"]
+        snapshot = client.get("/timeline").json()["snapshots"][str(base_date)]["naroch"]
+        assert snapshot["f"] == initial["chl_a_forecast"]
