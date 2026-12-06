@@ -10,6 +10,7 @@ data/raw/
 .pytest_cache/
 .mypy_cache/
 data/knowledge_graph/.*.lock
+data/interim/.*.parquet.lock
 
 # OS & IDE files
 .DS_Store

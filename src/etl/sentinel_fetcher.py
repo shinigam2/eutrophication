@@ -58,6 +58,7 @@ from rasterio.windows import transform as window_transform
 from shapely.geometry import MultiPolygon, Polygon, box, shape
 
 from src.etl.config import INTERIM_DIR, RAW_DIR, ProjectConfig, load_config
+from src.etl.parquet_store import save_download
 from src.etl.osm_geometry import load_lakes_geometries
 
 SENTINEL_RAW_DIR = RAW_DIR / "sentinel"
@@ -1084,23 +1085,11 @@ def fetch_all_scenes(
                             flush=True,
                         )
 
-    new_df = pd.DataFrame(all_rows)
-    if lake_ids and SCENES_PARQUET_PATH.exists():
-        old_df = pd.read_parquet(SCENES_PARQUET_PATH)
-        old_df = old_df[~old_df["water_body_id"].isin(target_lake_set)]
-        final_df = pd.concat([old_df, new_df], ignore_index=True)
-    else:
-        final_df = new_df
-
-    if not final_df.empty:
-        final_df = (
-            final_df.drop_duplicates(subset=["water_body_id", "scene_id"])
-            .sort_values(["water_body_id", "scene_date", "scene_id"])
-            .reset_index(drop=True)
-        )
-
-    INTERIM_DIR.mkdir(parents=True, exist_ok=True)
-    final_df.to_parquet(SCENES_PARQUET_PATH, index=False)
+    final_df = save_download(
+        SCENES_PARQUET_PATH, pd.DataFrame(all_rows),
+        keys=["water_body_id", "scene_id"], order=["water_body_id", "scene_date", "scene_id"],
+        partial=bool(lake_ids or months) or start_date is not None or end_date is not None,
+    )
     print(
         f"[S2] Сохранено {len(final_df)} валидных спутниковых наблюдений в {SCENES_PARQUET_PATH}"
     )

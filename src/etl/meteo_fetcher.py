@@ -36,6 +36,7 @@ import requests
 
 from src.etl.config import INTERIM_DIR, RAW_DIR, load_config
 from src.etl.osm_geometry import load_lakes_geometries
+from src.etl.parquet_store import save_download
 
 NASA_POWER_URL = "https://power.larc.nasa.gov/api/temporal/daily/point"
 USER_AGENT = "BelarusLakeEutrophicationETL/1.0 (BSUIR/BSU coursework research)"
@@ -184,6 +185,9 @@ def fetch_all_meteo(
             force_refresh=force_refresh,
         )
         df_lake = parse_nasa_power_payload(lid, payload)
+        if df_lake.empty:
+            print(f"  • {lid:<12}: NASA POWER не вернул суточных записей.")
+            continue
         dfs.append(df_lake)
 
         nan_counts = {
@@ -198,24 +202,15 @@ def fetch_all_meteo(
             f"Tср={df_lake['temp_mean_c'].mean():.1f}°C | {nan_str}"
         )
 
-    new_df = pd.concat(dfs, ignore_index=True)
-
-    # При инкрементальном добавлении (--lake) объединяем с уже собранным meteo_clean.parquet
-    if lake_ids and METEO_PARQUET_PATH.exists():
-        old_df = pd.read_parquet(METEO_PARQUET_PATH)
-        old_df = old_df[~old_df["water_body_id"].isin(set(lakes_geoms.keys()))]
-        final_df = pd.concat([old_df, new_df], ignore_index=True)
-    else:
-        final_df = new_df
-
-    final_df = (
-        final_df.drop_duplicates(subset=["water_body_id", "date"])
-        .sort_values(["water_body_id", "date"])
-        .reset_index(drop=True)
+    new_df = (
+        pd.concat(dfs, ignore_index=True)
+        if dfs else pd.DataFrame(columns=["water_body_id", "date", *PARAM_MAP.values()])
+    )
+    final_df = save_download(
+        METEO_PARQUET_PATH, new_df, keys=["water_body_id", "date"], order=["water_body_id", "date"],
+        partial=bool(lake_ids) or start_date is not None or end_date is not None,
     )
 
-    INTERIM_DIR.mkdir(parents=True, exist_ok=True)
-    final_df.to_parquet(METEO_PARQUET_PATH, index=False)
     print(
         f"[METEO] Сохранено {len(final_df)} суточных записей ({final_df['water_body_id'].nunique()} озёр) "
         f"в {METEO_PARQUET_PATH}"
